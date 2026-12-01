@@ -254,17 +254,22 @@ once.
   redacted from errors/Debug; still visible on the process argv/**/proc**).
   Optional: `splunk-source`, `splunk-sourcetype`, `splunk-index`,
   `splunk-insecureskipverify` (`true`/`1` skips TLS verify).
-  Event shape: `time`, `event.line`, `event.source` (`stdout`/`stderr`),
-  `event.tag`. Invalid UTF-8 is replaced with U+FFFD. Unknown `splunk-*`
-  opts and **--log-label** are rejected.
-  One-second connect/request timeout; transient errors, HTTP 429, and
-  5xx retry once (duplicates possible). Other 4xx, TLS failures, HEC
-  `code` != 0, and responses over 64 KiB do not retry. After a failed
-  line, remaining complete lines in that write are dropped; a partial
-  stays buffered. Logging failure does not stop the container.
-  TLS verification uses the platform trust store.
-  Not implemented vs Docker: queues, batching, gzip, `json`/`raw`,
-  a custom CA file, indexer ack, disk buffering.
+
+  Each complete line is posted as one JSON object. The `time` is seconds
+  since the Unix epoch. The `event.source` is `stdout` or `stderr`.
+  The `event.tag` is **--log-tag** when that option is set. Otherwise it is
+  the container name, the first 12 characters of the container id, or
+  `conmon`. When set, `splunk-source`, `splunk-sourcetype`, and `splunk-index`
+  are added as top-level fields.
+
+      {
+        "time": 1710000000.0,
+        "event": {
+          "line": "hello",
+          "source": "stdout",
+          "tag": "myctr"
+        }
+      }
 
   Example:
 
