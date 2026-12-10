@@ -79,10 +79,10 @@ PY
 @test "splunk: stdout and stderr are delivered to the HEC endpoint" {
     setup_container_env "echo splunk-out; echo splunk-err >&2"
     start_hec ok
+    use_splunk_token test-token
     run_conmon_with_default_args \
         --log-driver splunk \
         --log-driver-opt "splunk-url=http://127.0.0.1:${HEC_PORT}/services/collector/event" \
-        --log-driver-opt splunk-token=test-token \
         --log-driver-opt splunk-source=conmon-test \
         --log-driver-opt splunk-sourcetype=conmon:line \
         --log-driver-opt splunk-index=main \
@@ -105,21 +105,21 @@ PY
     setup_container_env "echo still-ran"
     local port
     port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
+    use_splunk_token test-token
     run_conmon_with_default_args \
         --log-driver splunk \
-        --log-driver-opt "splunk-url=http://127.0.0.1:${port}/services/collector/event" \
-        --log-driver-opt splunk-token=test-token
+        --log-driver-opt "splunk-url=http://127.0.0.1:${port}/services/collector/event"
 }
 
 @test "splunk: non-blocking mode still delivers to the HEC endpoint" {
     setup_container_env "echo splunk-nb"
     start_hec ok
+    use_splunk_token test-token
     run_conmon_with_default_args \
         --log-driver splunk \
         --log-mode non-blocking \
         --log-max-buffer-size 1m \
-        --log-driver-opt "splunk-url=http://127.0.0.1:${HEC_PORT}/services/collector/event" \
-        --log-driver-opt splunk-token=test-token
+        --log-driver-opt "splunk-url=http://127.0.0.1:${HEC_PORT}/services/collector/event"
 
     local log
     log=$(cat "$HEC_LOG")
@@ -129,8 +129,62 @@ PY
 @test "splunk: HTTP 500 does not stop the container" {
     setup_container_env "echo still-ran"
     start_hec fail
+    use_splunk_token test-token
     run_conmon_with_default_args \
         --log-driver splunk \
-        --log-driver-opt "splunk-url=http://127.0.0.1:${HEC_PORT}/services/collector/event" \
-        --log-driver-opt splunk-token=test-token
+        --log-driver-opt "splunk-url=http://127.0.0.1:${HEC_PORT}/services/collector/event"
+}
+
+@test "splunk: token fd delivers the token and keeps it off procfs" {
+    local token="hec-${RANDOM}-$$-procfs"
+    setup_container_env "echo splunk-secret-line; sleep 30"
+    start_hec ok
+    export CONMON_LOG_PATH="$TEST_TMPDIR/conmon-secret.log"
+    use_splunk_token "$token"
+    start_conmon_with_default_args \
+        --log-driver splunk \
+        --log-driver-opt "splunk-url=http://127.0.0.1:${HEC_PORT}/services/collector/event"
+    unset CONMON_LOG_PATH
+
+    local log=""
+    local _
+    for _ in $(seq 1 50); do
+        log=$(cat "$HEC_LOG" 2>/dev/null || true)
+        [[ "$log" == *'"line":"splunk-secret-line"'* ]] && break
+        sleep 0.05
+    done
+    [[ "$log" == *"Authorization: Splunk ${token}"* ]]
+    [[ "$log" == *'"line":"splunk-secret-line"'* ]]
+
+    if [[ ! -r /proc/self/cmdline ]]; then
+        skip "procfs is not available"
+    fi
+    kill -0 "$CONMON_PID" || die "conmon $CONMON_PID exited before process inspection"
+
+    python3 - "$CONMON_PID" "$token" "$CONTAINER_PIDFILE" "$TEST_TMPDIR/conmon-secret.log" <<'PY'
+from pathlib import Path
+import sys
+
+conmon = int(sys.argv[1])
+token = sys.argv[2].encode()
+pidfile = Path(sys.argv[3])
+debug_log = Path(sys.argv[4])
+
+def assert_clean(pid):
+    proc = Path(f"/proc/{pid}")
+    cmdline = (proc / "cmdline").read_bytes()
+    environ = (proc / "environ").read_bytes()
+    if not cmdline:
+        raise SystemExit(f"empty command line for pid {pid}")
+    if token in cmdline or token in environ:
+        raise SystemExit(f"credential exposed by pid {pid}")
+
+assert_clean(conmon)
+assert_clean(int(pidfile.read_text().strip()))
+log = debug_log.read_bytes()
+if not log:
+    raise SystemExit("empty conmon debug log")
+if token in log:
+    raise SystemExit("credential exposed in debug log")
+PY
 }

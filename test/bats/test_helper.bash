@@ -482,16 +482,37 @@ _run_conmon() {
     CONMON_PIDFILE="$TEST_TMPDIR/conmon-pidfile.$CONMON_STARTED"
     CONTAINER_PIDFILE="$TEST_TMPDIR/pidfile.$CONMON_STARTED"
 
-    run timeout 10s "$CONMON_BINARY" \
-        --cid "$CTR_ID" \
-        --cuuid "$CTR_ID" \
-        --runtime "$RUNTIME_BINARY" \
-        --bundle "$BUNDLE_PATH" \
-        --socket-dir-path "$SOCKET_PATH" \
-        --log-level trace \
-        --container-pidfile "$CONTAINER_PIDFILE" \
-        --syslog \
-        --conmon-pidfile "$CONMON_PIDFILE" "$@"
+    local -a conmon_args=(
+        --cid "$CTR_ID"
+        --cuuid "$CTR_ID"
+        --runtime "$RUNTIME_BINARY"
+        --bundle "$BUNDLE_PATH"
+        --socket-dir-path "$SOCKET_PATH"
+        --log-level trace
+        --container-pidfile "$CONTAINER_PIDFILE"
+        --syslog
+        --conmon-pidfile "$CONMON_PIDFILE"
+        "$@"
+    )
+    if [[ -n "${_CONMON_SPLUNK_TOKEN_SET:-}" ]]; then
+        local token=${_CONMON_SPLUNK_TOKEN-}
+        local token_fd
+        unset _CONMON_SPLUNK_TOKEN _CONMON_SPLUNK_TOKEN_SET
+        # Bash picks a free descriptor. `run` inherits it; close it afterwards.
+        exec {token_fd}< <(printf '%s' "$token")
+        run timeout 10s "$CONMON_BINARY" "${conmon_args[@]}" \
+            --log-driver-secret-fd "$token_fd"
+        exec {token_fd}<&-
+    else
+        run timeout 10s "$CONMON_BINARY" "${conmon_args[@]}"
+    fi
+}
+
+# Arrange for the next conmon launch to read the raw token from a pipe.
+# The variable is not exported, so the child does not see it in the environment.
+use_splunk_token() {
+    _CONMON_SPLUNK_TOKEN=$1
+    _CONMON_SPLUNK_TOKEN_SET=1
 }
 
 # Helper function to run conmon with default arguments where conmon is

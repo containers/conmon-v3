@@ -21,11 +21,18 @@ use conmon::exit::write_exit_files;
 use conmon::log;
 use conmon::logging::plugin::initialize_log_plugins;
 use conmon::runtime::process::exit_command_allowed;
+use conmon::runtime::stdio::read_pipe;
+use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use std::fs;
+use std::os::fd::FromRawFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+/// Largest `--log-driver-secret-fd` payload. Matches the man page.
+const LOG_DRIVER_SECRET_MAX_BYTES: usize = 64 * 1024;
 
 /// Check whether the path refers to an executable file (used for pre-validation only).
 fn is_executable(p: &Path) -> bool {
@@ -54,7 +61,41 @@ fn run_conmon(opts: Opts) -> ConmonResult<i32> {
     // too early.
     // We therefore keep the track of fds opened on conmon start before we open
     // anything else.
-    let open_files = snapshot_open_fds();
+    // `mut` is used when the log-driver secret pipe is removed from the snapshot.
+    let mut open_files = snapshot_open_fds();
+
+    // Read the secret pipe before any logger is built and before debug
+    // logging, then close it. Take the inherited descriptor the same way as
+    // an OCI pipe, then read it with `read_pipe` until the writer closes.
+    // `--version` does not read the pipe.
+    let log_driver_secret = match opts.log_driver_secret_fd {
+        Some(fd) if !opts.version_flag => {
+            // SAFETY: the flag names a descriptor inherited from the parent.
+            // Nothing else has taken ownership of it yet.
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            open_files.remove(fd);
+            fcntl(&owned, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).map_err(|_| {
+                ConmonError::new("unable to set close-on-exec on the log-driver secret fd", 1)
+            })?;
+            let mut payload = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = read_pipe(&owned, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if payload.len().saturating_add(n) > LOG_DRIVER_SECRET_MAX_BYTES {
+                    return Err(ConmonError::new(
+                        format!("log-driver secret exceeds {LOG_DRIVER_SECRET_MAX_BYTES} bytes"),
+                        1,
+                    ));
+                }
+                payload.extend_from_slice(&buf[..n]);
+            }
+            Some(payload)
+        }
+        _ => None,
+    };
 
     // Start logging.
     let log_path = PathBuf::new();
@@ -107,7 +148,8 @@ fn run_conmon(opts: Opts) -> ConmonResult<i32> {
     let plugin_names: Vec<&str> = plugin_entries.iter().map(|(n, _)| n.as_str()).collect();
     info!("Using log plugin(s): {:?}", plugin_names);
     let delivery = log_delivery_mode(&opts)?;
-    let mut log_plugin = initialize_log_plugins(&plugin_entries, delivery)?;
+    let mut log_plugin =
+        initialize_log_plugins(&plugin_entries, delivery, log_driver_secret.as_deref())?;
 
     // logging_passthrough: only true when the sole plugin is passthrough.
     let logging_passthrough = plugin_entries.len() == 1 && plugin_entries[0].0 == "passthrough";
