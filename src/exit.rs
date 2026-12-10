@@ -277,7 +277,7 @@ impl OpenFilesSnapshot {
         }
     }
 
-    fn has(&self, fd: RawFd) -> bool {
+    pub(crate) fn has(&self, fd: RawFd) -> bool {
         if fd < 0 {
             return false;
         }

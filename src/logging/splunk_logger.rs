@@ -29,15 +29,16 @@ const OPT_INSECURE: &str = "splunk-insecureskipverify";
 
 /// Synchronous Splunk HEC logger: one POST per complete container line.
 ///
-/// Required opts: `splunk-url` (full `http(s)://...` event endpoint) and
-/// `splunk-token`. Does not dial until the first line. Transient failures
+/// Required: `splunk-url` and the HEC token. The token is `splunk-token` in
+/// `log_driver_opts`, or `secret` from `--log-driver-secret-fd`. The pipe
+/// bytes are used when both are set. Does not dial until the first line. Transient failures
 /// rebuild the client and retry the same body once; permanent failures do
 /// not. After a failed line, remaining complete lines in that `write` are
 /// dropped (partial stays buffered). Logging failure does not stop the
 /// container.
 pub struct SplunkLogger {
     url: String,
-    token: Secret,
+    authorization: ureq::http::HeaderValue,
     source: Option<String>,
     sourcetype: Option<String>,
     index: Option<String>,
@@ -52,7 +53,7 @@ impl std::fmt::Debug for SplunkLogger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SplunkLogger")
             .field("url", &self.url)
-            .field("token", &self.token)
+            .field("authorization", &self.authorization)
             .field("source", &self.source)
             .field("sourcetype", &self.sourcetype)
             .field("index", &self.index)
@@ -63,20 +64,39 @@ impl std::fmt::Debug for SplunkLogger {
 }
 
 impl SplunkLogger {
-    pub fn new(cfg: &LogPluginCfg) -> ConmonResult<Self> {
+    pub fn new(cfg: &LogPluginCfg, secret: Option<&[u8]>) -> ConmonResult<Self> {
         if !cfg.log_labels.is_empty() {
             return Err(ConmonError::new("splunk doesn't support --log-label", 1));
         }
 
         let opts = parse_splunk_opts(&cfg.log_driver_opts)?;
         let url = require_nonempty(&opts, OPT_URL)?;
-        let token = require_nonempty(&opts, OPT_TOKEN)?;
+        let secret_token = match secret {
+            Some(bytes) => Some(
+                std::str::from_utf8(bytes)
+                    .map_err(|_| ConmonError::new("splunk token is not valid UTF-8", 1))?,
+            ),
+            None => None,
+        };
+        let token =
+            secret_token.unwrap_or_else(|| opts.get(OPT_TOKEN).map(String::as_str).unwrap_or(""));
+        if token.is_empty() {
+            let message = if secret.is_some() || opts.contains_key(OPT_TOKEN) {
+                format!("{OPT_TOKEN} must not be empty")
+            } else {
+                format!("missing {OPT_TOKEN}")
+            };
+            return Err(ConmonError::new(message, 1));
+        }
+        let mut authorization = ureq::http::HeaderValue::from_str(&format!("Splunk {token}"))
+            .map_err(|_| ConmonError::new("invalid splunk-token", 1))?;
+        authorization.set_sensitive(true);
         validate_hec_url(&url)?;
         let insecure = parse_bool_opt(opts.get(OPT_INSECURE))?;
 
         Ok(Self {
             url,
-            token: Secret::new(token),
+            authorization,
             source: nonempty_opt(&opts, OPT_SOURCE),
             sourcetype: nonempty_opt(&opts, OPT_SOURCETYPE),
             index: nonempty_opt(&opts, OPT_INDEX),
@@ -140,22 +160,23 @@ impl SplunkLogger {
     }
 
     fn fail(&self, err: AttemptError) -> ConmonError {
-        let err = err.redacted(self.token.expose());
         warn!("splunk: failed to send event: {}", err.message());
         err.into()
     }
 
     fn post_once(&mut self, payload: &str) -> Result<(), AttemptError> {
-        let auth = format!("Splunk {}", self.token.expose());
         let response = self
             .agent
             .post(&self.url)
-            .header("Authorization", &auth)
-            .header("Content-Type", "application/json")
+            .header(
+                ureq::http::header::AUTHORIZATION,
+                self.authorization.clone(),
+            )
+            .header(ureq::http::header::CONTENT_TYPE, "application/json")
             .send(payload.as_bytes());
         let mut response = match response {
             Ok(response) => response,
-            Err(err) => return Err(classify_ureq_error(err, self.token.expose())),
+            Err(err) => return Err(classify_ureq_error(err)),
         };
         let status = response.status().as_u16();
         let body = match response
@@ -165,7 +186,7 @@ impl SplunkLogger {
             .read_to_string()
         {
             Ok(body) => body,
-            Err(err) => return Err(classify_ureq_error(err, self.token.expose())),
+            Err(err) => return Err(classify_ureq_error(err)),
         };
         classify_response(status, &body)
     }
@@ -192,31 +213,6 @@ impl LogPlugin for SplunkLogger {
     }
 }
 
-/// HEC token. `Debug` and `Display` never print the value.
-struct Secret(String);
-
-impl Secret {
-    fn new(value: String) -> Self {
-        Self(value)
-    }
-
-    fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("[redacted]")
-    }
-}
-
-impl std::fmt::Display for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("[redacted]")
-    }
-}
-
 enum AttemptError {
     Transient(String),
     Permanent(String),
@@ -238,13 +234,6 @@ impl AttemptError {
     fn message(&self) -> &str {
         match self {
             Self::Transient(message) | Self::Permanent(message) => message,
-        }
-    }
-
-    fn redacted(self, token: &str) -> Self {
-        match self {
-            Self::Transient(message) => Self::Transient(redact(&message, token)),
-            Self::Permanent(message) => Self::Permanent(redact(&message, token)),
         }
     }
 }
@@ -279,7 +268,7 @@ fn classify_response(status: u16, body: &str) -> Result<(), AttemptError> {
 
 /// Classify ureq transport/read errors. HTTP statuses use [`classify_response`]
 /// (`http_status_as_error(false)`), so `StatusCode` is not expected here.
-fn classify_ureq_error(err: UreqError, token: &str) -> AttemptError {
+fn classify_ureq_error(err: UreqError) -> AttemptError {
     use std::io::ErrorKind;
 
     let transient = match &err {
@@ -296,7 +285,7 @@ fn classify_ureq_error(err: UreqError, token: &str) -> AttemptError {
         _ => false,
     };
 
-    let message = redact(&err.to_string(), token);
+    let message = err.to_string();
     if transient {
         AttemptError::transient(message)
     } else {
@@ -315,13 +304,6 @@ fn hec_success(body: &str) -> Result<(), String> {
         Some(code) => Err(format!("HEC error code {code}")),
         None => Err("HEC response missing code".into()),
     }
-}
-
-fn redact(message: &str, token: &str) -> String {
-    if token.is_empty() {
-        return message.to_string();
-    }
-    message.replace(token, "[redacted]")
 }
 
 fn unix_time_secs() -> Value {
@@ -453,20 +435,23 @@ mod tests {
             log_tag: Some("ctr".into()),
             log_driver_opts: opts
                 .iter()
-                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
                 .collect(),
             ..LogPluginCfg::default()
         }
     }
 
     fn logger(url: &str) -> SplunkLogger {
-        SplunkLogger::new(&cfg(&[
-            ("splunk-url", url),
-            ("splunk-token", "sekret"),
-            ("splunk-source", "src"),
-            ("splunk-sourcetype", "stype"),
-            ("splunk-index", "main"),
-        ]))
+        SplunkLogger::new(
+            &cfg(&[
+                ("splunk-url", url),
+                ("splunk-token", "sekret"),
+                ("splunk-source", "src"),
+                ("splunk-sourcetype", "stype"),
+                ("splunk-index", "main"),
+            ]),
+            None,
+        )
         .expect("logger")
     }
 
@@ -615,6 +600,17 @@ mod tests {
                 "missing splunk-token",
             ),
             (
+                &[("splunk-url", "http://127.0.0.1/e"), ("splunk-token", "")][..],
+                "splunk-token must not be empty",
+            ),
+            (
+                &[
+                    ("splunk-url", "http://127.0.0.1/e"),
+                    ("splunk-token", "bad\ntoken"),
+                ][..],
+                "invalid splunk-token",
+            ),
+            (
                 &[("splunk-url", ""), ("splunk-token", "t")][..],
                 "must not be empty",
             ),
@@ -658,21 +654,30 @@ mod tests {
                 "invalid splunk-insecureskipverify",
             ),
         ] {
-            let err = SplunkLogger::new(&cfg(opts)).unwrap_err();
+            let err = SplunkLogger::new(&cfg(opts), None).unwrap_err();
+            let rendered = err.to_string();
             assert!(
-                err.to_string().contains(needle),
+                rendered.contains(needle),
                 "opts={opts:?} err={err} needle={needle}"
             );
+            for (_, value) in opts {
+                if value.contains('\n') {
+                    assert!(!rendered.contains(value), "{err}");
+                }
+            }
         }
 
-        let err = SplunkLogger::new(&LogPluginCfg {
-            log_labels: vec!["A=b".into()],
-            log_driver_opts: vec![
-                ("splunk-url".into(), "http://127.0.0.1/e".into()),
-                ("splunk-token".into(), "t".into()),
-            ],
-            ..LogPluginCfg::default()
-        })
+        let err = SplunkLogger::new(
+            &LogPluginCfg {
+                log_labels: vec!["A=b".into()],
+                log_driver_opts: vec![
+                    ("splunk-url".into(), "http://127.0.0.1/e".into()),
+                    ("splunk-token".into(), "t".into()),
+                ],
+                ..LogPluginCfg::default()
+            },
+            None,
+        )
         .unwrap_err();
         assert!(err.to_string().contains("doesn't support --log-label"));
     }
@@ -682,22 +687,65 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut logger = SplunkLogger::new(&cfg(&[
-            (
-                "splunk-url",
-                &format!("https://{addr}/services/collector/event"),
-            ),
-            ("splunk-token", "sekret"),
-            ("splunk-insecureskipverify", "true"),
-        ]))
+        let mut logger = SplunkLogger::new(
+            &cfg(&[
+                (
+                    "splunk-url",
+                    &format!("https://{addr}/services/collector/event"),
+                ),
+                ("splunk-token", "sekret"),
+                ("splunk-insecureskipverify", "true"),
+            ]),
+            None,
+        )
         .unwrap();
         assert!(listener.accept().is_err());
         logger.reopen().unwrap();
         assert!(listener.accept().is_err());
         let rendered = format!("{logger:?}");
-        assert!(rendered.contains("[redacted]"));
+        assert!(rendered.contains("Sensitive"));
         assert!(!rendered.contains("sekret"));
-        assert_eq!(logger.token.to_string(), "[redacted]");
+        assert!(logger.authorization.is_sensitive());
+    }
+
+    #[test]
+    fn token_bytes_are_not_echoed() {
+        let marker = "utf8-secret";
+        let mut bytes = marker.as_bytes().to_vec();
+        bytes.push(0xff);
+        let err = SplunkLogger::new(&cfg(&[("splunk-url", "http://127.0.0.1/e")]), Some(&bytes))
+            .unwrap_err();
+        assert_eq!(err.msg, "splunk token is not valid UTF-8");
+        assert!(!err.msg.contains(marker));
+
+        let server = TestServer::start();
+        server.push(Step::Status(200, r#"{"text":"Success","code":0}"#));
+        let mut plugin = SplunkLogger::new(
+            &cfg(&[("splunk-url", &server.url), ("splunk-token", "cli-token")]),
+            Some(b"pipe-token"),
+        )
+        .unwrap();
+        plugin.write(true, b"hi\n").unwrap();
+        let hdr = server.seen()[0].0.to_ascii_lowercase();
+        assert!(hdr.contains("authorization: splunk pipe-token"), "{hdr}");
+        assert!(!hdr.contains("cli-token"), "{hdr}");
+    }
+
+    #[test]
+    fn authorization_header_stays_sensitive() {
+        let mut auth = ureq::http::HeaderValue::from_static("Splunk sekret");
+        auth.set_sensitive(true);
+        let cloned = auth.clone();
+        assert!(auth.is_sensitive());
+        assert!(cloned.is_sensitive());
+        let req = ureq::get("http://127.0.0.1/").header(ureq::http::header::AUTHORIZATION, cloned);
+        let value = req
+            .headers_ref()
+            .unwrap()
+            .get(ureq::http::header::AUTHORIZATION)
+            .unwrap();
+        assert!(value.is_sensitive());
+        assert_eq!(value.as_bytes(), b"Splunk sekret");
     }
 
     #[test]
@@ -746,14 +794,17 @@ mod tests {
 
         let server = TestServer::start();
         server.push(Step::Status(200, r#"{"text":"Success","code":0}"#));
-        let mut plugin = SplunkLogger::new(&LogPluginCfg {
-            name: Some("box".into()),
-            log_driver_opts: vec![
-                ("splunk-url".into(), server.url.clone()),
-                ("splunk-token".into(), "sekret".into()),
-            ],
-            ..LogPluginCfg::default()
-        })
+        let mut plugin = SplunkLogger::new(
+            &LogPluginCfg {
+                name: Some("box".into()),
+                log_driver_opts: vec![
+                    ("splunk-url".into(), server.url.clone()),
+                    ("splunk-token".into(), "sekret".into()),
+                ],
+                ..LogPluginCfg::default()
+            },
+            None,
+        )
         .unwrap();
         plugin.write(true, b"hi\n").unwrap();
         let value: Value = serde_json::from_str(&server.seen()[0].1).unwrap();
@@ -859,14 +910,11 @@ mod tests {
     }
 
     #[test]
-    fn classify_ureq_tls_and_token_redaction() {
-        assert!(classify_ureq_error(UreqError::ConnectionFailed, "tok").is_transient());
-        assert!(!classify_ureq_error(UreqError::TlsRequired, "tok").is_transient());
-        assert!(!classify_ureq_error(UreqError::Tls("cert"), "tok").is_transient());
-        assert!(!classify_ureq_error(UreqError::BodyExceedsLimit(1), "tok").is_transient());
-        let err = classify_ureq_error(UreqError::BadUri("sekret".into()), "sekret");
-        assert!(err.message().contains("[redacted]"));
-        assert!(!err.message().contains("sekret"));
+    fn classify_ureq_tls_and_transport() {
+        assert!(classify_ureq_error(UreqError::ConnectionFailed).is_transient());
+        assert!(!classify_ureq_error(UreqError::TlsRequired).is_transient());
+        assert!(!classify_ureq_error(UreqError::Tls("cert")).is_transient());
+        assert!(!classify_ureq_error(UreqError::BodyExceedsLimit(1)).is_transient());
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
