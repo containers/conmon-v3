@@ -289,7 +289,7 @@ once.
   event URL). Dialing starts on the first line.
   Required: `splunk-url` and the HEC token. Pass the token with
   **--log-driver-opt** `splunk-token=`, or through **--log-driver-secret-fd**
-  (see **Splunk token**). Debug output and errors redact the token.
+  (see **Splunk token**).
   Optional **--log-driver-opt** values: `splunk-source`, `splunk-sourcetype`,
   `splunk-index`, `splunk-insecureskipverify` (`true`/`1` skips TLS verify).
 
