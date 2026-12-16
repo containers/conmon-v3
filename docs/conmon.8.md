@@ -247,10 +247,12 @@ once.
 
 **--log-driver-secret-fd**=_FD_
 
-: Inherited read end of a pipe that carries a log-driver secret.
-  The argument is the descriptor number, not the secret. The only
-  secret defined today is the Splunk HEC token. See **Splunk token**
-  below.
+: Inherited read end of a pipe that carries one log-driver secret.
+  The argument is the descriptor number, not the secret. conmon reads
+  that payload once and passes the same bytes to every configured
+  driver. It does not carry a separate secret for each driver. Only
+  the Splunk driver uses the bytes today, as the HEC token. Other
+  drivers ignore them. See **Splunk token** below.
 
 **--log-mode**=_MODE_
 
@@ -322,15 +324,17 @@ once.
 
 **--log-driver-secret-fd** names the inherited read end of a pipe.
 The engine keeps the write end. The only secret defined today is the
-Splunk HEC token: raw UTF-8, then EOF, not trimmed. At most 65536
-bytes. conmon reads until the write end closes.
+Splunk HEC token: raw UTF-8, then EOF, not trimmed. conmon reads until
+the write end closes. The same bytes go to every configured driver;
+only Splunk uses them.
 
 Spawn conmon with the read end, write the token, and close the write
 end before waiting on `_OCI_SYNCPIPE` or `_OCI_ATTACHPIPE`. Waiting
 for readiness before writing the token deadlocks.
 
 **--log-driver-opt** `splunk-token=` also supplies the token. That value
-is visible on the command line. The inherited pipe keeps the token off
+is visible on the command line. If both are set, conmon warns and uses
+the pipe. The inherited pipe keeps the token off
 the command line, out of the environment, and out of diagnostic output.
 `conmon --help` lists this option when the transport exists; that does
 not mean the Splunk driver was built. `conmon --version` prints only

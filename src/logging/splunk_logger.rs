@@ -30,8 +30,9 @@ const OPT_INSECURE: &str = "splunk-insecureskipverify";
 /// Synchronous Splunk HEC logger: one POST per complete container line.
 ///
 /// Required: `splunk-url` and the HEC token. The token is `splunk-token` in
-/// `log_driver_opts`, or `secret` from `--log-driver-secret-fd`. The pipe
-/// bytes are used when both are set. Does not dial until the first line. Transient failures
+/// `log_driver_opts`, or `secret` from `--log-driver-secret-fd`. When both
+/// are set, the pipe bytes are used and a warning is logged. Does not dial
+/// until the first line. Transient failures
 /// rebuild the client and retry the same body once; permanent failures do
 /// not. After a failed line, remaining complete lines in that `write` are
 /// dropped (partial stays buffered). Logging failure does not stop the
@@ -71,6 +72,9 @@ impl SplunkLogger {
 
         let opts = parse_splunk_opts(&cfg.log_driver_opts)?;
         let url = require_nonempty(&opts, OPT_URL)?;
+        if secret.is_some() && opts.contains_key(OPT_TOKEN) {
+            warn!("splunk-token is ignored because --log-driver-secret-fd was also set");
+        }
         let secret_token = match secret {
             Some(bytes) => Some(
                 std::str::from_utf8(bytes)
