@@ -95,16 +95,20 @@ impl LogDriverKind {
 
     /// Construct the logger for this kind.
     ///
+    /// `secret` is the payload of `--log-driver-secret-fd`, when that option
+    /// was set. Each driver uses the bytes or ignores them.
     /// Construction can still fail (for example, a missing log file or a
     /// journald container id that is too short).
-    fn open(self, cfg: &LogPluginCfg) -> ConmonResult<LogDriver> {
+    fn open(self, cfg: &LogPluginCfg, secret: Option<&[u8]>) -> ConmonResult<LogDriver> {
+        #[cfg(not(feature = "splunk"))]
+        let _ = secret;
         match self {
             Self::None | Self::Passthrough => Ok(LogDriver::None(NoneLogger::new(cfg)?)),
             Self::File => Ok(LogDriver::File(Box::new(FileLogger::new(cfg)?))),
             Self::Journald => Ok(LogDriver::Journald(Box::new(JournaldLogger::new(cfg)?))),
             Self::Syslog => Ok(LogDriver::Syslog(Box::new(SyslogLogger::new(cfg)?))),
             #[cfg(feature = "splunk")]
-            Self::Splunk => Ok(LogDriver::Splunk(Box::new(SplunkLogger::new(cfg)?))),
+            Self::Splunk => Ok(LogDriver::Splunk(Box::new(SplunkLogger::new(cfg, secret)?))),
         }
     }
 }
@@ -194,17 +198,19 @@ impl LogPlugin for MultiLogPlugin {
 /// returns a MultiLogPlugin that fans out to all of them.
 ///
 /// `delivery` applies to the whole set. Non-blocking mode wraps that set in
-/// one shared queue.
+/// one shared queue. `secret` is the `--log-driver-secret-fd` payload. Each
+/// driver uses the bytes or ignores them.
 pub fn initialize_log_plugins(
     entries: &[(String, LogPluginCfg)],
     delivery: DeliveryMode,
+    secret: Option<&[u8]>,
 ) -> ConmonResult<Box<dyn LogPlugin>> {
     if entries.is_empty() {
         return Err(ConmonError::new("No log plugin entries provided", 1));
     }
     let mut plugins: Vec<LogDriver> = Vec::with_capacity(entries.len());
     for (name, cfg) in entries {
-        plugins.push(LogDriverKind::parse(name)?.open(cfg)?);
+        plugins.push(LogDriverKind::parse(name)?.open(cfg, secret)?);
     }
     let plugin: Box<dyn LogPlugin + Send> = if plugins.len() == 1 {
         Box::new(plugins.into_iter().next().unwrap())
@@ -222,7 +228,7 @@ pub fn initialize_log_plugins(
 /// Thin wrapper for a single (name, cfg) pair; delegates to initialize_log_plugins.
 pub fn initialize_log_plugin(name: &str, cfg: &LogPluginCfg) -> ConmonResult<Box<dyn LogPlugin>> {
     let entries = [(name.to_string(), cfg.clone())];
-    initialize_log_plugins(&entries, DeliveryMode::Blocking)
+    initialize_log_plugins(&entries, DeliveryMode::Blocking, None)
 }
 
 #[cfg(test)]
@@ -277,7 +283,7 @@ mod tests {
             ("passthrough".to_string(), cfg.clone()),
             ("none".to_string(), cfg),
         ];
-        let mut plugin = initialize_log_plugins(&entries, DeliveryMode::Blocking)?;
+        let mut plugin = initialize_log_plugins(&entries, DeliveryMode::Blocking, None)?;
         plugin.write(true, b"hello")?;
         plugin.write(false, b"world")?;
         plugin.reopen()?;

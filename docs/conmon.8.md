@@ -215,7 +215,7 @@ once.
     (process-global; only one such driver may be active). With
     `syslog-address`, messages are sent to a remote endpoint (see below).
   * `splunk` - POST each container line to a Splunk HTTP Event Collector
-    endpoint. See **Splunk HEC** below.
+    endpoint. See **Splunk HEC** and **Splunk token** below.
   * `none` - Discard container output.
   * `passthrough` - Do not capture container output. The container inherits
     conmon's standard streams, and conmon does not create an attach socket.
@@ -245,6 +245,15 @@ once.
   pid, then the line and a trailing newline. Those sockets have no
   octet-count prefix.
 
+**--log-driver-secret-fd**=_FD_
+
+: Inherited read end of a pipe that carries one log-driver secret.
+  The argument is the descriptor number, not the secret. conmon reads
+  that payload once and passes the same bytes to every configured
+  driver. It does not carry a separate secret for each driver. Only
+  the Splunk driver uses the bytes today, as the HEC token. Other
+  drivers ignore them. See **Splunk token** below.
+
 **--log-mode**=_MODE_
 
 : How container output is delivered to every configured driver.
@@ -272,18 +281,19 @@ once.
       conmon ... --log-driver splunk \
           --log-mode non-blocking \
           --log-max-buffer-size 4m \
-          --log-driver-opt splunk-url=https://splunk.example:8088/services/collector/event \
-          --log-driver-opt splunk-token=HEC_TOKEN
+          --log-driver-secret-fd 7 \
+          --log-driver-opt splunk-url=https://splunk.example:8088/services/collector/event
 
 **Splunk HEC**
 
 : Available when built with Cargo feature `splunk` (default). Sends one
   JSON event per container line to `splunk-url` (full `http(s)://` HEC
   event URL). Dialing starts on the first line.
-  Required: `splunk-url`, `splunk-token` (`Authorization: Splunk <token>`;
-  redacted from errors/Debug; still visible on the process argv/**/proc**).
-  Optional: `splunk-source`, `splunk-sourcetype`, `splunk-index`,
-  `splunk-insecureskipverify` (`true`/`1` skips TLS verify).
+  Required: `splunk-url` and the HEC token. Pass the token with
+  **--log-driver-opt** `splunk-token=`, or through **--log-driver-secret-fd**
+  (see **Splunk token**).
+  Optional **--log-driver-opt** values: `splunk-source`, `splunk-sourcetype`,
+  `splunk-index`, `splunk-insecureskipverify` (`true`/`1` skips TLS verify).
 
   Each complete line is posted as one JSON object. The `time` is seconds
   since the Unix epoch. The `event.source` is `stdout` or `stderr`.
@@ -305,10 +315,30 @@ once.
 
       conmon --cid ID --cuuid ID --runtime /usr/bin/crun \
           --log-driver splunk \
+          --log-driver-secret-fd 7 \
           --log-driver-opt splunk-url=https://splunk.example:8088/services/collector/event \
-          --log-driver-opt splunk-token=HEC_TOKEN \
           --log-driver-opt splunk-index=main \
           --log-tag myctr ...
+
+## Splunk token
+
+**--log-driver-secret-fd** names the inherited read end of a pipe.
+The engine keeps the write end. The only secret defined today is the
+Splunk HEC token: raw UTF-8, then EOF, not trimmed. conmon reads until
+the write end closes. The same bytes go to every configured driver;
+only Splunk uses them.
+
+Spawn conmon with the read end, write the token, and close the write
+end before waiting on `_OCI_SYNCPIPE` or `_OCI_ATTACHPIPE`. Waiting
+for readiness before writing the token deadlocks.
+
+**--log-driver-opt** `splunk-token=` also supplies the token. That value
+is visible on the command line. If both are set, conmon warns and uses
+the pipe. The inherited pipe keeps the token off
+the command line, out of the environment, and out of diagnostic output.
+`conmon --help` lists this option when the transport exists; that does
+not mean the Splunk driver was built. `conmon --version` prints only
+the version and commit.
 
 **-l**, **--log-path**=_SPEC_ (multiple)
 

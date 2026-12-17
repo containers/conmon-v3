@@ -111,6 +111,16 @@ pub struct Opts {
     #[arg(long = "log-driver-opt", value_parser = parse_log_driver_opt)]
     pub log_driver_opts: Vec<(String, String)>,
 
+    /// Inherited pipe read end carrying a log-driver secret.
+    ///
+    /// The argument is a descriptor number, not the secret.
+    #[arg(
+        long = "log-driver-secret-fd",
+        value_name = "FD",
+        value_parser = clap::value_parser!(i32).range(3..)
+    )]
+    pub log_driver_secret_fd: Option<i32>,
+
     /// Delivery mode for every configured log driver: `blocking` or `non-blocking`.
     ///
     /// `blocking` (the default) writes on the stdio thread. `non-blocking`
@@ -1064,13 +1074,14 @@ mod tests {
                     "splunk-url".into(),
                     "https://splunk.example:8088/services/collector/event".into(),
                 ),
-                ("splunk-token".into(), "secret".into()),
+                ("splunk-token".into(), "command-line-token".into()),
             ],
             ..Default::default()
         };
         let entries = determine_log_driver(&o)?;
         assert_eq!(entries[0].0, "splunk");
         assert_eq!(entries[0].1.log_driver_opts.len(), 2);
+        crate::logging::splunk_logger::SplunkLogger::new(&entries[0].1, None)?;
         Ok(())
     }
 

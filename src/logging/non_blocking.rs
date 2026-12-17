@@ -412,6 +412,7 @@ mod tests {
             DeliveryMode::NonBlocking {
                 max_buffer_size: 1_000,
             },
+            None,
         )
         .unwrap();
         plugin.write(true, b"hi").unwrap();

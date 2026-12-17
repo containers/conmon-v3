@@ -4,8 +4,7 @@ use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::unistd::write;
 use serde_json::{Map, Value};
 use std::env;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::io::RawFd;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 
 /// Abstraction over environment access (so tests can mock it).
 pub trait Env {
@@ -119,7 +118,7 @@ mod tests {
     use mockall::{mock, predicate::eq};
     use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     use serde_json::Value;
-    use std::os::{fd::IntoRawFd, unix::io::AsRawFd};
+    use std::os::fd::{AsRawFd, IntoRawFd};
 
     mock! {
         pub FakeEnv {}
